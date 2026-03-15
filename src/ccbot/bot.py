@@ -59,6 +59,7 @@ from telegram.ext import (
 
 from .config import config
 from .handlers.callback_data import (
+    CB_APPROVE_TOGGLE,
     CB_ASK_DOWN,
     CB_ASK_ENTER,
     CB_ASK_ESC,
@@ -80,6 +81,11 @@ from .handlers.callback_data import (
     CB_SESSION_SELECT,
     CB_KEYS_PREFIX,
     CB_SCREENSHOT_REFRESH,
+    CB_STOP_CC,
+    CB_WF_IMPL,
+    CB_WF_PLAN,
+    CB_WF_REV,
+    CB_WF_SPEC,
     CB_WIN_BIND,
     CB_WIN_CANCEL,
     CB_WIN_NEW,
@@ -132,8 +138,9 @@ from .handlers.status_polling import status_poll_loop
 from .screenshot import text_to_image
 from .session import session_manager
 from .session_monitor import NewMessage, SessionMonitor
-from .terminal_parser import extract_bash_output, is_interactive_ui
+from .terminal_parser import extract_bash_output, is_interactive_ui, parse_status_line
 from .tmux_manager import tmux_manager
+from .handlers.session_control import handle_stop
 from .transcribe import close_client as close_transcribe_client
 from .transcribe import transcribe_voice
 from .utils import ccbot_dir
@@ -967,6 +974,16 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         # Small delay to let UI render in Telegram before text arrives
         await asyncio.sleep(0.3)
 
+    # Check for pending workflow phase — prefix text with skill command
+    wf_pending = context.user_data.get("_wf_pending") if context.user_data else None
+    if wf_pending and wf_pending.get("window_id") == wid:
+        elapsed = time.monotonic() - wf_pending.get("ts", 0)
+        if elapsed < 120.0:
+            skill_cmd = wf_pending["skill_cmd"]
+            text = f"{skill_cmd} {text}" if text.strip() else skill_cmd
+        if context.user_data is not None:
+            context.user_data.pop("_wf_pending", None)
+
     success, message = await session_manager.send_to_window(wid, text)
     if not success:
         await safe_reply(update.message, f"❌ {message}")
@@ -1007,8 +1024,16 @@ async def _create_and_bind_window(
     assert isinstance(query, CallbackQuery)
     assert isinstance(user, User)
 
+    # Carry over approval_mode from existing binding (if topic is being rebound)
+    approval_mode = False
+    if pending_thread_id is not None:
+        existing = session_manager.get_binding_for_thread(user.id, pending_thread_id)
+        if existing:
+            approval_mode = existing.approval_mode
+
+    extra_args = "--permission-mode plan" if approval_mode else ""
     success, message, created_wname, created_wid = await tmux_manager.create_window(
-        selected_path, resume_session_id=resume_session_id
+        selected_path, resume_session_id=resume_session_id, extra_args=extra_args
     )
     if success:
         logger.info(
@@ -1060,7 +1085,11 @@ async def _create_and_bind_window(
         if pending_thread_id is not None:
             # Thread bind flow: bind thread to newly created window
             session_manager.bind_thread(
-                user.id, pending_thread_id, created_wid, window_name=created_wname
+                user.id,
+                pending_thread_id,
+                created_wid,
+                window_name=created_wname,
+                approval_mode=approval_mode,
             )
 
             # Rename the topic to match the window name
@@ -1559,6 +1588,106 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         except Exception as e:
             logger.error(f"Failed to refresh screenshot: {e}")
             await query.answer("Failed to refresh", show_alert=True)
+
+    # Session control: Stop button
+    elif data.startswith(CB_STOP_CC):
+        window_id = data[len(CB_STOP_CC) :]
+        thread_id = _get_thread_id(update)
+        # Validate window_id matches the caller's topic binding
+        bound_wid = session_manager.resolve_window_for_thread(user.id, thread_id)
+        if bound_wid != window_id:
+            await query.answer("Session mismatch", show_alert=True)
+            return
+        feedback = await handle_stop(context.bot, user.id, thread_id, window_id)
+        await query.answer(feedback)
+
+    # Session control: Approval mode toggle
+    elif data.startswith(CB_APPROVE_TOGGLE):
+        window_id = data[len(CB_APPROVE_TOGGLE) :]
+        thread_id = _get_thread_id(update)
+        bound_wid = session_manager.resolve_window_for_thread(user.id, thread_id)
+        if bound_wid != window_id:
+            await query.answer("Session mismatch", show_alert=True)
+            return
+        binding = session_manager.get_binding_for_thread(
+            user.id, thread_id or 0
+        )
+        if not binding:
+            await query.answer("No binding found", show_alert=True)
+            return
+        new_mode = not binding.approval_mode
+        session_manager.set_approval_mode(user.id, thread_id or 0, new_mode)
+        label = "ON" if new_mode else "OFF"
+        # Check if session is currently running
+        w = await tmux_manager.find_window_by_id(window_id)
+        if w:
+            await query.answer(
+                f"Approval mode {label} — takes effect on next session start",
+                show_alert=True,
+            )
+        else:
+            await query.answer(f"Approval mode {label}")
+        # Update the status bar keyboard to reflect new toggle state
+        from .handlers.session_control import send_or_update_status_bar, classify_session_state
+        from .terminal_parser import parse_status_line as _parse_sl
+        from .session import last_activity as _la
+        pane_text = await tmux_manager.capture_pane(window_id) if w else None
+        status_text = _parse_sl(pane_text) if pane_text else None
+        interactive = is_interactive_ui(pane_text) if pane_text else False
+        state = classify_session_state(
+            status_text, _la.get(window_id), w is not None, interactive
+        )
+        await send_or_update_status_bar(
+            context.bot, user.id, thread_id, window_id, state,
+            status_detail=status_text, approval_mode=new_mode,
+        )
+
+    # Workflow menu: spec / plan / build / review
+    elif data.startswith(CB_WF_SPEC) or data.startswith(CB_WF_PLAN) or data.startswith(CB_WF_IMPL) or data.startswith(CB_WF_REV):
+        # Determine which prefix matched
+        for pfx, skill_cmd in (
+            (CB_WF_SPEC, "/spec-writer"),
+            (CB_WF_PLAN, "/council-plan"),
+            (CB_WF_IMPL, "/council-implement"),
+            (CB_WF_REV, "/council-review"),
+        ):
+            if data.startswith(pfx):
+                window_id = data[len(pfx) :]
+                break
+        else:
+            await query.answer("Invalid data")
+            return
+
+        thread_id = _get_thread_id(update)
+        bound_wid = session_manager.resolve_window_for_thread(user.id, thread_id)
+        if bound_wid != window_id:
+            await query.answer("Session mismatch", show_alert=True)
+            return
+
+        w = await tmux_manager.find_window_by_id(window_id)
+        if not w:
+            await query.answer("No active session", show_alert=True)
+            return
+
+        # Check if session is busy
+        pane_text = await tmux_manager.capture_pane(window_id)
+        if pane_text and parse_status_line(pane_text) is not None:
+            await query.answer(
+                "Session busy — Stop first or wait", show_alert=True
+            )
+            return
+
+        # Set pending workflow state — next text message will be prefixed with skill command
+        if context.user_data is not None:
+            context.user_data["_wf_pending"] = {
+                "skill_cmd": skill_cmd,
+                "window_id": window_id,
+                "ts": time.monotonic(),
+            }
+        await query.answer(
+            "Type task description (2 min) or send empty to start",
+            show_alert=True,
+        )
 
     elif data == "noop":
         await query.answer()

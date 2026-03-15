@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -46,6 +47,12 @@ class TmuxManager:
         """
         self.session_name = session_name or config.tmux_session_name
         self._server: libtmux.Server | None = None
+        # TTL cache for list_windows() — avoids repeated to_thread calls within
+        # the same poll cycle (status polling + session monitor).
+        self._windows_cache: list[TmuxWindow] | None = None
+        self._windows_cache_time: float = 0.0
+        _WINDOWS_CACHE_TTL = 0.5  # seconds
+        self._cache_ttl = _WINDOWS_CACHE_TTL
 
     @property
     def server(self) -> libtmux.Server:
@@ -135,7 +142,17 @@ class TmuxManager:
 
             return windows
 
-        return await asyncio.to_thread(_sync_list_windows)
+        now = time.monotonic()
+        if self._windows_cache is not None and (now - self._windows_cache_time) < self._cache_ttl:
+            return self._windows_cache
+        result = await asyncio.to_thread(_sync_list_windows)
+        self._windows_cache = result
+        self._windows_cache_time = time.monotonic()
+        return result
+
+    def invalidate_windows_cache(self) -> None:
+        """Invalidate the list_windows TTL cache (call after create/kill)."""
+        self._windows_cache = None
 
     async def find_window_by_name(self, window_name: str) -> TmuxWindow | None:
         """Find a window by its name.
@@ -362,7 +379,13 @@ class TmuxManager:
                 logger.error(f"Failed to kill window {window_id}: {e}")
                 return False
 
-        return await asyncio.to_thread(_sync_kill)
+        result = await asyncio.to_thread(_sync_kill)
+        if result:
+            self.invalidate_windows_cache()
+        return result
+
+    # Validated allowlist for extra_args passed to Claude command
+    _VALID_EXTRA_ARGS: frozenset[str] = frozenset({"", "--permission-mode plan"})
 
     async def create_window(
         self,
@@ -370,6 +393,7 @@ class TmuxManager:
         window_name: str | None = None,
         start_claude: bool = True,
         resume_session_id: str | None = None,
+        extra_args: str = "",
     ) -> tuple[bool, str, str, str]:
         """Create a new tmux window and optionally start Claude Code.
 
@@ -378,10 +402,14 @@ class TmuxManager:
             window_name: Optional window name (defaults to directory name)
             start_claude: Whether to start claude command
             resume_session_id: If set, append --resume <id> to claude command
+            extra_args: Additional CLI args (must be in _VALID_EXTRA_ARGS allowlist)
 
         Returns:
             Tuple of (success, message, window_name, window_id)
         """
+        if extra_args not in self._VALID_EXTRA_ARGS:
+            logger.error("Rejected invalid extra_args: %r", extra_args)
+            return False, f"Invalid extra_args: {extra_args!r}", "", ""
         # Validate directory first
         path = Path(work_dir).expanduser().resolve()
         if not path.exists():
@@ -421,6 +449,8 @@ class TmuxManager:
                         cmd = config.claude_command
                         if resume_session_id:
                             cmd = f"{cmd} --resume {resume_session_id}"
+                        if extra_args:
+                            cmd = f"{cmd} {extra_args}"
                         pane.send_keys(cmd, enter=True)
 
                 logger.info(
@@ -440,7 +470,10 @@ class TmuxManager:
                 logger.error(f"Failed to create window: {e}")
                 return False, f"Failed to create window: {e}", "", ""
 
-        return await asyncio.to_thread(_create_and_start)
+        result = await asyncio.to_thread(_create_and_start)
+        if result[0]:  # success
+            self.invalidate_windows_cache()
+        return result
 
 
 # Global instance with default session name

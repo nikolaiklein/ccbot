@@ -14,6 +14,7 @@ Key classes: SessionMonitor, NewMessage, SessionInfo.
 import asyncio
 import json
 import logging
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Awaitable
@@ -22,6 +23,7 @@ import aiofiles
 
 from .config import config
 from .monitor_state import MonitorState, TrackedSession
+from .session import last_activity
 from .tmux_manager import tmux_manager
 from .transcript_parser import TranscriptParser
 from .utils import read_cwd_from_jsonl
@@ -266,7 +268,11 @@ class SessionMonitor:
             logger.error("Error reading session file %s: %s", file_path, e)
         return new_entries
 
-    async def check_for_updates(self, active_session_ids: set[str]) -> list[NewMessage]:
+    async def check_for_updates(
+        self,
+        active_session_ids: set[str],
+        session_to_window: dict[str, str] | None = None,
+    ) -> list[NewMessage]:
         """Check all sessions for new assistant messages.
 
         Reads from last byte offset. Emits both intermediate
@@ -274,6 +280,7 @@ class SessionMonitor:
 
         Args:
             active_session_ids: Set of session IDs currently in session_map
+            session_to_window: Reverse map session_id → window_id for liveness tracking
         """
         new_messages = []
 
@@ -333,6 +340,11 @@ class SessionMonitor:
                         f"Read {len(new_entries)} new entries for "
                         f"session {session_info.session_id}"
                     )
+                    # Stamp liveness for stuck detection
+                    if session_to_window:
+                        wid = session_to_window.get(session_info.session_id)
+                        if wid:
+                            last_activity[wid] = time.monotonic()
 
                 # Parse new entries using the shared logic, carrying over pending tools
                 carry = self._pending_tools.get(session_info.session_id, {})
@@ -454,9 +466,16 @@ class SessionMonitor:
             )
             sessions_to_remove.add(old_session_id)
 
-        # Perform cleanup
+        # Perform cleanup — only remove sessions not referenced by any current window
+        active_session_ids = set(current_map.values())
         if sessions_to_remove:
             for session_id in sessions_to_remove:
+                if session_id in active_session_ids:
+                    logger.info(
+                        "Session %s still used by another window, skipping removal",
+                        session_id,
+                    )
+                    continue
                 self.state.remove_session(session_id)
                 self._file_mtimes.pop(session_id, None)
             self.state.save_if_dirty()
@@ -490,8 +509,15 @@ class SessionMonitor:
                 current_map = await self._detect_and_cleanup_changes()
                 active_session_ids = set(current_map.values())
 
+                # Build reverse map for liveness tracking
+                session_to_window = {
+                    sid: wid for wid, sid in current_map.items()
+                }
+
                 # Check for new messages (all I/O is async)
-                new_messages = await self.check_for_updates(active_session_ids)
+                new_messages = await self.check_for_updates(
+                    active_session_ids, session_to_window
+                )
 
                 for msg in new_messages:
                     status = "complete" if msg.is_complete else "streaming"

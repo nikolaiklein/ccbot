@@ -49,3 +49,11 @@ CB_SESSION_CANCEL = "rs:cancel"  # cancel
 
 # Screenshot control keys
 CB_KEYS_PREFIX = "kb:"  # kb:<key_id>:<window>
+
+# Session control — stop / approve / workflow
+CB_STOP_CC = "st:cc:"  # st:cc:<window_id>
+CB_APPROVE_TOGGLE = "ap:tgl:"  # ap:tgl:<window_id>
+CB_WF_SPEC = "wf:spec:"  # wf:spec:<window_id>
+CB_WF_PLAN = "wf:plan:"  # wf:plan:<window_id>
+CB_WF_IMPL = "wf:impl:"  # wf:impl:<window_id>
+CB_WF_REV = "wf:rev:"  # wf:rev:<window_id>

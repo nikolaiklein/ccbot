@@ -39,6 +39,10 @@ from .utils import atomic_write_json
 
 logger = logging.getLogger(__name__)
 
+# In-memory liveness tracking for stuck detection (NOT persisted)
+# Maps window_id → monotonic timestamp of last JSONL activity
+last_activity: dict[str, float] = {}
+
 
 @dataclass
 class WindowState:
@@ -83,6 +87,19 @@ class ClaudeSession:
 
 
 @dataclass
+class ThreadBinding:
+    """Binding from a topic thread to a tmux window.
+
+    Attributes:
+        window_id: Tmux window ID (e.g. '@0')
+        approval_mode: When True, next session launch uses --permission-mode plan
+    """
+
+    window_id: str
+    approval_mode: bool = False
+
+
+@dataclass
 class SessionManager:
     """Manages session state for Claude Code.
 
@@ -91,14 +108,14 @@ class SessionManager:
 
     window_states: window_id -> WindowState (session_id, cwd, window_name)
     user_window_offsets: user_id -> {window_id -> byte_offset}
-    thread_bindings: user_id -> {thread_id -> window_id}
+    thread_bindings: user_id -> {thread_id -> ThreadBinding}
     window_display_names: window_id -> window_name (for display)
     group_chat_ids: "user_id:thread_id" -> group chat_id (for supergroup routing)
     """
 
     window_states: dict[str, WindowState] = field(default_factory=dict)
     user_window_offsets: dict[int, dict[str, int]] = field(default_factory=dict)
-    thread_bindings: dict[int, dict[int, str]] = field(default_factory=dict)
+    thread_bindings: dict[int, dict[int, ThreadBinding]] = field(default_factory=dict)
     # window_id -> display name (window_name)
     window_display_names: dict[str, str] = field(default_factory=dict)
     # "user_id:thread_id" -> group chat_id (for supergroup forum topic routing)
@@ -121,7 +138,14 @@ class SessionManager:
                 str(uid): offsets for uid, offsets in self.user_window_offsets.items()
             },
             "thread_bindings": {
-                str(uid): {str(tid): wid for tid, wid in bindings.items()}
+                str(uid): {
+                    str(tid): (
+                        {"window_id": b.window_id, "approval_mode": b.approval_mode}
+                        if b.approval_mode
+                        else b.window_id
+                    )
+                    for tid, b in bindings.items()
+                }
                 for uid, bindings in self.thread_bindings.items()
             },
             "window_display_names": self.window_display_names,
@@ -152,7 +176,17 @@ class SessionManager:
                     for uid, offsets in state.get("user_window_offsets", {}).items()
                 }
                 self.thread_bindings = {
-                    int(uid): {int(tid): wid for tid, wid in bindings.items()}
+                    int(uid): {
+                        int(tid): (
+                            ThreadBinding(
+                                window_id=val["window_id"],
+                                approval_mode=val.get("approval_mode", False),
+                            )
+                            if isinstance(val, dict)
+                            else ThreadBinding(window_id=val)
+                        )
+                        for tid, val in bindings.items()
+                    }
                     for uid, bindings in state.get("thread_bindings", {}).items()
                 }
                 self.window_display_names = state.get("window_display_names", {})
@@ -168,8 +202,8 @@ class SessionManager:
                         break
                 if not needs_migration:
                     for bindings in self.thread_bindings.values():
-                        for wid in bindings.values():
-                            if not self._is_window_id(wid):
+                        for binding in bindings.values():
+                            if not self._is_window_id(binding.window_id):
                                 needs_migration = True
                                 break
                         if needs_migration:
@@ -254,22 +288,26 @@ class SessionManager:
 
         # --- Migrate thread_bindings ---
         for uid, bindings in self.thread_bindings.items():
-            new_bindings: dict[int, str] = {}
-            for tid, val in bindings.items():
-                if self._is_window_id(val):
-                    if val in live_ids:
-                        new_bindings[tid] = val
+            new_bindings: dict[int, ThreadBinding] = {}
+            for tid, binding in bindings.items():
+                wid = binding.window_id
+                if self._is_window_id(wid):
+                    if wid in live_ids:
+                        new_bindings[tid] = binding
                     else:
-                        display = self.window_display_names.get(val, val)
+                        display = self.window_display_names.get(wid, wid)
                         new_id = live_by_name.get(display)
                         if new_id:
                             logger.info(
                                 "Re-resolved thread binding %s -> %s (name=%s)",
-                                val,
+                                wid,
                                 new_id,
                                 display,
                             )
-                            new_bindings[tid] = new_id
+                            new_bindings[tid] = ThreadBinding(
+                                window_id=new_id,
+                                approval_mode=binding.approval_mode,
+                            )
                             self.window_display_names[new_id] = display
                             changed = True
                         else:
@@ -277,23 +315,26 @@ class SessionManager:
                                 "Dropping stale thread binding: user=%d, thread=%d, wid=%s",
                                 uid,
                                 tid,
-                                val,
+                                wid,
                             )
                             changed = True
                 else:
-                    # Old format: val is window_name
-                    new_id = live_by_name.get(val)
+                    # Old format: wid is window_name
+                    new_id = live_by_name.get(wid)
                     if new_id:
-                        logger.info("Migrating thread binding %s -> %s", val, new_id)
-                        new_bindings[tid] = new_id
-                        self.window_display_names[new_id] = val
+                        logger.info("Migrating thread binding %s -> %s", wid, new_id)
+                        new_bindings[tid] = ThreadBinding(
+                            window_id=new_id,
+                            approval_mode=binding.approval_mode,
+                        )
+                        self.window_display_names[new_id] = wid
                         changed = True
                     else:
                         logger.info(
                             "Dropping old-format thread binding: user=%d, thread=%d, name=%s",
                             uid,
                             tid,
-                            val,
+                            wid,
                         )
                         changed = True
             self.thread_bindings[uid] = new_bindings
@@ -722,7 +763,12 @@ class SessionManager:
     # --- Thread binding management ---
 
     def bind_thread(
-        self, user_id: int, thread_id: int, window_id: str, window_name: str = ""
+        self,
+        user_id: int,
+        thread_id: int,
+        window_id: str,
+        window_name: str = "",
+        approval_mode: bool = False,
     ) -> None:
         """Bind a Telegram topic thread to a tmux window.
 
@@ -731,10 +777,13 @@ class SessionManager:
             thread_id: Telegram topic thread ID
             window_id: Tmux window ID (e.g. '@0')
             window_name: Display name for the window (optional)
+            approval_mode: Whether to launch with --permission-mode plan
         """
         if user_id not in self.thread_bindings:
             self.thread_bindings[user_id] = {}
-        self.thread_bindings[user_id][thread_id] = window_id
+        self.thread_bindings[user_id][thread_id] = ThreadBinding(
+            window_id=window_id, approval_mode=approval_mode
+        )
         if window_name:
             self.window_display_names[window_id] = window_name
         self._save_state()
@@ -752,7 +801,8 @@ class SessionManager:
         bindings = self.thread_bindings.get(user_id)
         if not bindings or thread_id not in bindings:
             return None
-        window_id = bindings.pop(thread_id)
+        binding = bindings.pop(thread_id)
+        window_id = binding.window_id
         if not bindings:
             del self.thread_bindings[user_id]
         self._save_state()
@@ -769,7 +819,31 @@ class SessionManager:
         bindings = self.thread_bindings.get(user_id)
         if not bindings:
             return None
+        binding = bindings.get(thread_id)
+        return binding.window_id if binding else None
+
+    def get_binding_for_thread(
+        self, user_id: int, thread_id: int
+    ) -> ThreadBinding | None:
+        """Get the full ThreadBinding for a thread (includes approval_mode)."""
+        bindings = self.thread_bindings.get(user_id)
+        if not bindings:
+            return None
         return bindings.get(thread_id)
+
+    def set_approval_mode(
+        self, user_id: int, thread_id: int, approval_mode: bool
+    ) -> bool:
+        """Toggle approval_mode for a thread binding. Returns True if changed."""
+        bindings = self.thread_bindings.get(user_id)
+        if not bindings:
+            return False
+        binding = bindings.get(thread_id)
+        if not binding:
+            return False
+        binding.approval_mode = approval_mode
+        self._save_state()
+        return True
 
     def resolve_window_for_thread(
         self,
@@ -791,8 +865,8 @@ class SessionManager:
         the internal data structure directly.
         """
         for user_id, bindings in self.thread_bindings.items():
-            for thread_id, window_id in bindings.items():
-                yield user_id, thread_id, window_id
+            for thread_id, binding in bindings.items():
+                yield user_id, thread_id, binding.window_id
 
     async def find_users_for_session(
         self,

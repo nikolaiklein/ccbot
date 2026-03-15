@@ -23,7 +23,7 @@ import time
 from telegram import Bot
 from telegram.error import BadRequest
 
-from ..session import session_manager
+from ..session import last_activity, session_manager
 from ..terminal_parser import is_interactive_ui, parse_status_line
 from ..tmux_manager import tmux_manager
 from .interactive_ui import (
@@ -33,6 +33,10 @@ from .interactive_ui import (
 )
 from .cleanup import clear_topic_state
 from .message_queue import enqueue_status_update, get_message_queue
+from .session_control import (
+    classify_session_state,
+    send_or_update_status_bar,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +65,11 @@ async def update_status_message(
     """
     w = await tmux_manager.find_window_by_id(window_id)
     if not w:
-        # Window gone, enqueue clear (unless skipping status)
+        # Window gone — always update status bar (ENDED), enqueue clear if queue allows
+        from .session_control import SessionState
+        await send_or_update_status_bar(
+            bot, user_id, thread_id, window_id, SessionState.ENDED,
+        )
         if not skip_status:
             await enqueue_status_update(
                 bot, user_id, window_id, None, thread_id=thread_id
@@ -102,11 +110,25 @@ async def update_status_message(
         await handle_interactive_ui(bot, user_id, window_id, thread_id)
         return
 
-    # Normal status line check — skip if queue is non-empty
+    status_line = parse_status_line(pane_text)
+    interactive = is_interactive_ui(pane_text)
+
+    # Status bar ALWAYS updates (separate persistent message with Stop button).
+    # Must not be gated by skip_status — otherwise the status bar never appears
+    # during active sessions when the queue is busy.
+    state = classify_session_state(
+        status_line, last_activity.get(window_id), True, interactive
+    )
+    binding = session_manager.get_binding_for_thread(user_id, thread_id or 0)
+    approval = binding.approval_mode if binding else False
+    await send_or_update_status_bar(
+        bot, user_id, thread_id, window_id, state,
+        status_detail=status_line, approval_mode=approval,
+    )
+
+    # Enqueue status line update — skip if queue is non-empty to avoid flooding
     if skip_status:
         return
-
-    status_line = parse_status_line(pane_text)
 
     if status_line:
         await enqueue_status_update(
@@ -116,7 +138,6 @@ async def update_status_message(
             status_line,
             thread_id=thread_id,
         )
-    # If no status line, keep existing status message (don't clear on transient state)
 
 
 async def status_poll_loop(bot: Bot) -> None:
